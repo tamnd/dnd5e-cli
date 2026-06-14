@@ -1,0 +1,10 @@
+title       = "dnd5e"
+baseURL     = "https://dnd5e-cli.tamnd.com/"
+description = "A command line for dnd5e."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/dnd5e-cli"
