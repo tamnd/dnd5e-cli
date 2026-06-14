@@ -1,35 +1,36 @@
 // Package dnd5e is the library behind the dnd5e command line:
-// the HTTP client, request shaping, and the typed data models for dnd5e.
+// the HTTP client, request shaping, and the typed data models for the
+// D&D 5th Edition API (www.dnd5eapi.co).
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
+// transient failures (429 and 5xx) that any public API throws under load.
 // Build your endpoint calls and JSON decoding on top of it.
 package dnd5e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to dnd5e. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
+// DefaultUserAgent identifies the client to the D&D 5e API.
 const DefaultUserAgent = "dnd5e/dev (+https://github.com/tamnd/dnd5e-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at dnd5e.com; change it once you
-// know the real endpoints you want to read.
-const Host = "dnd5e.com"
+// Host is the site this client talks to.
+const Host = "www.dnd5eapi.co"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to dnd5e over HTTP.
+// apiBase is the versioned API path prefix.
+const apiBase = BaseURL + "/api/2014"
+
+// Client talks to the D&D 5e API over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -83,6 +84,7 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -123,78 +125,203 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on dnd5e.com. It is a stand-in for the typed records you
-// will model from the real dnd5e endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `dnd5e cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
+// --- output types ---
+
+// ListItem is a brief record returned by list endpoints.
+type ListItem struct {
+	Index string `kit:"id" json:"index"`
+	Name  string `json:"name"`
 	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+// Spell holds the details for a single D&D 5e spell.
+type Spell struct {
+	Index       string   `kit:"id" json:"index"`
+	Name        string   `json:"name"`
+	Level       int      `json:"level"`
+	School      string   `json:"school_name"`
+	CastingTime string   `json:"casting_time"`
+	Range       string   `json:"range"`
+	Duration    string   `json:"duration"`
+	Description []string `json:"desc"`
+	Components  []string `json:"components"`
+	Classes     []string `json:"class_names"`
+}
+
+// Monster holds the stat block for a single D&D 5e monster.
+type Monster struct {
+	Index           string  `kit:"id" json:"index"`
+	Name            string  `json:"name"`
+	Size            string  `json:"size"`
+	Type            string  `json:"type"`
+	Alignment       string  `json:"alignment"`
+	HitPoints       int     `json:"hit_points"`
+	ArmorClass      int     `json:"armor_class"`
+	ChallengeRating float64 `json:"challenge_rating"`
+	Strength        int     `json:"strength"`
+	Dexterity       int     `json:"dexterity"`
+	Constitution    int     `json:"constitution"`
+	Intelligence    int     `json:"intelligence"`
+	Wisdom          int     `json:"wisdom"`
+	Charisma        int     `json:"charisma"`
+}
+
+// Class holds the brief record for a D&D 5e character class.
+type Class struct {
+	Index  string `kit:"id" json:"index"`
+	Name   string `json:"name"`
+	HitDie int    `json:"hit_die"`
+}
+
+// --- wire types ---
+
+type wireListResponse struct {
+	Count   int        `json:"count"`
+	Results []ListItem `json:"results"`
+}
+
+type wireSpell struct {
+	Index  string `json:"index"`
+	Name   string `json:"name"`
+	Level  int    `json:"level"`
+	School struct {
+		Name string `json:"name"`
+	} `json:"school"`
+	CastingTime string   `json:"casting_time"`
+	Range       string   `json:"range"`
+	Duration    string   `json:"duration"`
+	Desc        []string `json:"desc"`
+	Components  []string `json:"components"`
+	Classes     []struct {
+		Name string `json:"name"`
+	} `json:"classes"`
+}
+
+type wireMonster struct {
+	Index      string `json:"index"`
+	Name       string `json:"name"`
+	Size       string `json:"size"`
+	Type       string `json:"type"`
+	Alignment  string `json:"alignment"`
+	HitPoints  int    `json:"hit_points"`
+	ArmorClass []struct {
+		Value int `json:"value"`
+	} `json:"armor_class"`
+	ChallengeRating float64 `json:"challenge_rating"`
+	Strength        int     `json:"strength"`
+	Dexterity       int     `json:"dexterity"`
+	Constitution    int     `json:"constitution"`
+	Intelligence    int     `json:"intelligence"`
+	Wisdom          int     `json:"wisdom"`
+	Charisma        int     `json:"charisma"`
+}
+
+// --- client methods ---
+
+// ListSpells returns a list of all spells, truncated to limit items.
+func (c *Client) ListSpells(ctx context.Context, limit int) ([]ListItem, error) {
+	body, err := c.Get(ctx, apiBase+"/spells")
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	var resp wireListResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse spells list: %w", err)
+	}
+	items := resp.Results
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	return items, nil
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
+// GetSpell fetches full details for a single spell by its index.
+func (c *Client) GetSpell(ctx context.Context, index string) (*Spell, error) {
+	index = strings.TrimSpace(index)
+	body, err := c.Get(ctx, apiBase+"/spells/"+index)
 	if err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	var ws wireSpell
+	if err := json.Unmarshal(body, &ws); err != nil {
+		return nil, fmt.Errorf("parse spell: %w", err)
 	}
-	return out, nil
+	s := &Spell{
+		Index:       ws.Index,
+		Name:        ws.Name,
+		Level:       ws.Level,
+		School:      ws.School.Name,
+		CastingTime: ws.CastingTime,
+		Range:       ws.Range,
+		Duration:    ws.Duration,
+		Description: ws.Desc,
+		Components:  ws.Components,
+	}
+	for _, cls := range ws.Classes {
+		s.Classes = append(s.Classes, cls.Name)
+	}
+	return s, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// ListMonsters returns a list of all monsters, truncated to limit items.
+func (c *Client) ListMonsters(ctx context.Context, limit int) ([]ListItem, error) {
+	body, err := c.Get(ctx, apiBase+"/monsters")
+	if err != nil {
+		return nil, err
 	}
-	return out
+	var resp wireListResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse monsters list: %w", err)
+	}
+	items := resp.Results
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	return items, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// GetMonster fetches full stats for a single monster by its index.
+func (c *Client) GetMonster(ctx context.Context, index string) (*Monster, error) {
+	index = strings.TrimSpace(index)
+	body, err := c.Get(ctx, apiBase+"/monsters/"+index)
+	if err != nil {
+		return nil, err
 	}
-	return s
+	var wm wireMonster
+	if err := json.Unmarshal(body, &wm); err != nil {
+		return nil, fmt.Errorf("parse monster: %w", err)
+	}
+	ac := 0
+	if len(wm.ArmorClass) > 0 {
+		ac = wm.ArmorClass[0].Value
+	}
+	return &Monster{
+		Index:           wm.Index,
+		Name:            wm.Name,
+		Size:            wm.Size,
+		Type:            wm.Type,
+		Alignment:       wm.Alignment,
+		HitPoints:       wm.HitPoints,
+		ArmorClass:      ac,
+		ChallengeRating: wm.ChallengeRating,
+		Strength:        wm.Strength,
+		Dexterity:       wm.Dexterity,
+		Constitution:    wm.Constitution,
+		Intelligence:    wm.Intelligence,
+		Wisdom:          wm.Wisdom,
+		Charisma:        wm.Charisma,
+	}, nil
+}
+
+// ListClasses returns all character classes.
+func (c *Client) ListClasses(ctx context.Context) ([]ListItem, error) {
+	body, err := c.Get(ctx, apiBase+"/classes")
+	if err != nil {
+		return nil, err
+	}
+	var resp wireListResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse classes list: %w", err)
+	}
+	return resp.Results, nil
 }
